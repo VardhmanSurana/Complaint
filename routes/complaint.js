@@ -1,57 +1,44 @@
 const bodyParser = require('body-parser');
 const express = require('express');
-const server = express();
 
 var router = express.Router();
 
 var database = require('../database');
 
-
 router.use(bodyParser.urlencoded());
 router.use(bodyParser.json());
 
+router.get('/', function(req, res){
+  var name = req.session.name;
+  var role = req.session.Role;
+  var sapid = req.session.sapid;
+  if (typeof name === 'undefined'){
+    res.status(401).json({ message: 'Not authenticated' });
+    return;
+  }
 
+  var complainSearchQuery = 'SELECT * FROM complaint_master';
 
-router.get("/", function(req, res, next){
-    var name = req.session.name;
-    var role = req.session.Role;
-    var sapid = req.session.sapid;
-    if (typeof name == 'undefined'){
-        res.redirect('/');
+  database.query(complainSearchQuery, function (error, complaintResult) {
+    if (error) {
+      console.error(error);
+      res.status(500).json({ message: 'Error searching for complaint.' });
+      return;
     }
-    else{
-    var complainSearchQuery = `SELECT * FROM complaint_master`;
 
-    database.query(complainSearchQuery, function (error, complaintResult) {
-        if (error) {
-            console.error(error);
-            res.status(500).send('Error searching for complaint.');
-            return;
-        }
+    var deptQuery = 'SELECT * FROM dept';
+    database.query(deptQuery, function (error, deptData) {
+      if (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Error searching for complaint.' });
+        return;
+      }
 
-        if (complaintResult.length === 0) {
-            res.status(404).send('Complaint not found.');
-            return;
-        }
-
-    var deptQuery = `SELECT * FROM dept`;
-    database.query(deptQuery, function (error, Dept) {
-        if (error) {
-            console.error(error);
-            res.status(500).send('Error searching for complaint.');
-            return;
-        }
-
-        if (Dept.length === 0) {
-            res.status(404).send('Complaint not found.');
-            return;
-        }
-        
-        var query = `SELECT DISTINCT
+      var query = `SELECT DISTINCT
         cm.*,
         c.*,
         d.dept_name,
-        DATE_FORMAT(c.created_dt, '%a %b %d %Y %H:%i:%s') AS formatted_created_dt,
+        to_char(c.created_dt, 'Dy Mon DD YYYY HH24:MI:SS') AS formatted_created_dt,
         ui.name,
         ui.sapid
       FROM
@@ -62,133 +49,140 @@ router.get("/", function(req, res, next){
         dept d ON d.dept_id = cm.dept_id
       JOIN
         user_id ui ON ui.sapid = c.created_by
-        where c.created_by = '${sapid}';
-        `;
-        database.query(query, function (error, data) {
-            if (error) {
-                console.error(error);
-                res.status(500).send('Error searching for complaint.');
-                return;
-            }
-    
+      where c.created_by = $1;
+      `;
+      database.query(query, [sapid], function (error, data) {
+        if (error) {
+          console.error(error);
+          res.status(500).json({ message: 'Error searching for complaint.' });
+          return;
+        }
 
-        res.render('complaint', { title: 'COMPLAIN PAGE', sampleData: data ,complaint_data : complaintResult,dept_data : Dept,action:'list',role_data : role});
-
+        res.json({
+          complaints: data,
+          complaintOptions: complaintResult,
+          departments: deptData,
+          role: role
         });
+      });
     });
+  });
 });
+
+router.get('/get_data1', function (request, response) {
+  var type = request.query.type;
+  var search_query = request.query.parent_value;
+
+  if (type === 'load_complaint') {
+    var query5 = 'SELECT id, complaint FROM complaint_master WHERE dept_id = $1';
+    database.query(query5, [Number(search_query)], function (error, data) {
+      if (error) {
+        response.status(500).json({ message: 'Error loading complaints' });
+        return;
+      }
+      response.json(data.map(row => row));
+    });
+  } else {
+    response.status(400).json({ message: 'Invalid request' });
+  }
+});
+
+router.post('/add_complaint', function (req, res) {
+  const complaint = req.body.Complaint;
+  const sapid = req.session.sapid;
+  const explain = req.body.explain;
+
+  if (!sapid) {
+    res.status(401).json({ message: 'Not authenticated' });
+    return;
+  }
+
+  const query = `INSERT INTO complaint (issue_detail, item, status, resolve_dt, created_by, created_dt, modify_dt)
+    VALUES ($1, $2, 'In Process', NULL, $3, CURRENT_TIMESTAMP, NULL)
+    RETURNING complaint_id;`;
+
+  database.query(query, [explain, complaint, sapid], function (error, data, result) {
+    if (error) {
+      console.error(error);
+      res.status(500).json({ message: 'Error adding complaint.' });
+    } else {
+      const con = result.rows[0].complaint_id;
+      const query1 = 'INSERT INTO history (complaint_id, sapid, type) VALUES ($1, $2, $3)';
+      database.query(query1, [con, sapid, 'Created'], function (historyError) {
+        if (historyError) {
+          console.error(historyError);
+          res.status(500).json({ message: 'Error logging history.' });
+        } else {
+          res.json({ message: 'Complaint added successfully.' });
+        }
+      });
     }
+  });
 });
 
+router.post('/edit/:complaint_id', function(req, res){
+  var complaint = req.body.Complaint;
+  var explain = req.body.explain;
+  var complaint_id = req.params.complaint_id;
+  var sapid = req.session.sapid;
 
+  if (!sapid) {
+    res.status(401).json({ message: 'Not authenticated' });
+    return;
+  }
 
-router.get('/get_data1', function (request, response, next) {
-    var type = request.query.type;
-    var search_query = request.query.parent_value;
+  var query = `UPDATE complaint SET issue_detail= $1,
+    item = $2,
+    modify_dt = CURRENT_DATE
+    where complaint_id = $3`;
 
-    if (type == 'load_complaint') {
-        var query5 = `SELECT id, complaint FROM complaint_master WHERE id IN 
-        (SELECT id FROM complaint_master WHERE dept_id = ${search_query})`;
+  database.query(query, [explain, complaint, complaint_id], function (error) {
+    if (error) {
+      console.error(error);
+      res.status(500).json({ message: 'Error updating complaint.' });
+    } else {
+      const query1 = 'INSERT INTO history (complaint_id, sapid, type) VALUES ($1, $2, $3)';
+      database.query(query1, [complaint_id, sapid, 'Edited'], function (historyError) {
+        if (historyError) {
+          console.error(historyError);
+          res.status(500).json({ message: 'Error logging history.' });
+        } else {
+          res.json({ message: 'Complaint updated successfully.' });
+        }
+      });
     }
-
-    database.query(query5, function (error, data) {
-        var data_a = data.map(row => row); 
-        response.json(data_a);
-    });
+  });
 });
 
+router.get('/delete/:complaint_id', function(request, response){
+  var complaint_id = request.params.complaint_id;
+  var sapid = request.session.sapid;
 
+  if (!sapid) {
+    response.status(401).json({ message: 'Not authenticated' });
+    return;
+  }
 
+  var query = 'DELETE FROM complaint WHERE complaint_id = $1';
 
-
-
-router.post('/add_complaint', function (req, res, next) {
-
-    const complaint = req.body.Complaint;
-    const sapid = req.session.sapid;
-    const explain = req.body.explain;
-    const query = `INSERT INTO complaint (complaint_id, issue_detail, item, status, resolve_dt, created_by, created_dt, modify_dt) 
-                        VALUES (NULL,'${explain}','${complaint}','In Process',NULL,'${sapid}',current_timestamp(),NULL);`
-       
-
-        database.query(query, function (error, result) {
-            if (error) {
-                console.error(error);
-                res.status(500).send('Error adding user.');
-            } else {
-                const con = result.insertId;
-                 const query1 = `INSERT INTO history (history_id, complaint_id, sapid, type) VALUES (NULL,${con},'${sapid}', 'Created');`
-                database.query(query1 ,function (error, result) {
-                    if (error) {
-                        console.error(error);
-                        res.status(500).send('Error adding user.');
-                    } else {
-                    res.redirect("/complaint");
-                    }
-                });
-            }
-    });
-});
-
-
-
-router.post('/edit/:complaint_id', function(req, res, next){
-
-	var complaint = req.body.Complaint;
-    var explain = req.body.explain;
-    var complaint_id = req.params.complaint_id;
-
-        var query = `UPDATE  complaint SET  issue_detail= "${explain}", 
-        item = "${complaint}",
-        modify_dt = CURDATE()
-        where complaint_id = '${complaint_id}'`;
-
-        database.query(query, function (error, result) {
-            if (error) {
-                console.error(error);
-                res.status(500).send('Error adding user.');
-            } else {
-                const query1 = `INSERT INTO history (history_id, complaint_id, sapid, type) VALUES (NULL,${complaint_id},'${sapid}', 'Edited');`
-                database.query(query1 ,function (error, result) {
-                    if (error) {
-                        console.error(error);
-                        res.status(500).send('Error adding user.');
-                    } else {
-                    res.redirect("/complaint");
-                    }
-                });
-            }
-    });
-});
-router.get('/delete/:complaint_id', function(request, response, next){
-
-	var complaint_id = request.params.complaint_id; 
-
-	var query = `
-	DELETE FROM complaint WHERE complaint_id = "${complaint_id}"
-	`;
-
-	database.query(query, function(error, data){
-
-		if(error)
-		{
-			throw error;
-		}
-		else
-		{
-            const query1 = `INSERT INTO history (history_id, complaint_id, sapid, type) VALUES (NULL,${complaint_id},'${sapid}', 'Deleted');`
-                database.query(query1 ,function (error, result) {
-                    if (error) {
-                        console.error(error);
-                        res.status(500).send('Error adding user.');
-                    } else {
-                    res.redirect("/complaint");
-                    }
-                });
-		}
-
-	});
-
+  database.query(query, [complaint_id], function(error){
+    if (error)
+    {
+      response.status(500).json({ message: 'Error deleting complaint.' });
+    }
+    else
+    {
+      const query1 = 'INSERT INTO history (complaint_id, sapid, type) VALUES ($1, $2, $3)';
+      database.query(query1, [complaint_id, sapid, 'Deleted'], function (historyError) {
+        if (historyError) {
+          console.error(historyError);
+          response.status(500).json({ message: 'Error logging history.' });
+        } else {
+          response.json({ message: 'Complaint deleted successfully.' });
+        }
+      });
+    }
+  });
 });
 
 module.exports = router;

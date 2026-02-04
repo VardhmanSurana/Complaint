@@ -1,6 +1,6 @@
 const bodyParser = require('body-parser');
 const express = require('express');
-const server = express();
+const bcrypt = require('bcrypt');
 
 var router = express.Router();
 
@@ -9,69 +9,76 @@ var database = require('../database');
 router.use(bodyParser.urlencoded());
 router.use(bodyParser.json());
 
-router.get('/', function(req, res, next) {
-    res.render('index', { title: 'Login', session: req.session });
+router.get('/session', function(req, res) {
+  if (!req.session || !req.session.sapid) {
+    res.status(401).json({ message: 'Not authenticated' });
+    return;
+  }
+
+  res.json({
+    name: req.session.name,
+    dept_id: req.session.dept_id,
+    role: req.session.Role,
+    sapid: req.session.sapid
+  });
 });
 
-router.post('/login', function(request, response, next){
+router.post('/login', function(request, response){
+  var sapid = request.body.name;
+  var password = request.body.password;
 
-    var sapid = request.body.name;
+  if (!sapid || !password) {
+    response.status(400).json({ message: 'Please enter SAPID and Password details' });
+    return;
+  }
 
-    console.log(sapid);
+  var query = 'SELECT * FROM user_id WHERE sapid = $1';
 
-    var password = request.body.password;
-
-    if(sapid && password)
-    {
-        query = `
-        SELECT * FROM user_id
-        WHERE sapid = '${sapid}';
-        `;
-
-        database.query(query, function(error, data){
-
-            if(data.length > 0)
-            {
-                for(var count = 0; count < data.length; count++)
-                {
-                    if(data[count].password == password)
-                    {
-                        console.log(sapid);
-                        request.session.name = data[count].name;
-                        request.session.dept_id = data[count].dept_id; 
-                        request.session.Role = data[count].Role;
-                        request.session.sapid = data[count].sapid;
-
-                        response.redirect("/home");
-                    }
-                    else
-                    {
-                        response.send('Incorrect Password');
-                    }
-                }
-            }
-            else
-            {
-                response.send('Incorrect SAPID');
-            }
-            response.end();
-        });
-    }
-    else
-    {
-        response.send('Please Enter SAPID and Password Details');
-        response.end();
+  database.query(query, [sapid], async function(error, data){
+    if (error) {
+      response.status(500).json({ message: 'Error checking credentials' });
+      return;
     }
 
+    if (data.length > 0)
+    {
+      var user = data[0];
+      try {
+        const isMatch = await bcrypt.compare(password, user.password);
+        if (isMatch)
+        {
+          request.session.name = user.name;
+          request.session.dept_id = user.dept_id;
+          request.session.Role = user.role || user.Role;
+          request.session.sapid = user.sapid;
+
+          response.json({
+            message: 'Login successful',
+            user: {
+              name: user.name,
+              dept_id: user.dept_id,
+              role: user.role || user.Role,
+              sapid: user.sapid
+            }
+          });
+          return;
+        }
+      } catch (hashError) {
+        response.status(500).json({ message: 'Error checking credentials' });
+        return;
+      }
+
+      response.status(401).json({ message: 'Incorrect password' });
+      return;
+    }
+
+    response.status(401).json({ message: 'Incorrect SAPID' });
+  });
 });
-router.get('/logout', function(request, response, next){
 
-    request.session.destroy();
-
-    response.redirect("/");
-
+router.post('/logout', function(request, response){
+  request.session.destroy();
+  response.json({ message: 'Logged out' });
 });
-
-
 
 module.exports = router;
